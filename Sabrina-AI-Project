@@ -1,16 +1,3 @@
-"""
-💋 AI Project — Sabrina Persona 🖤✨
-
-A fictional roleplay persona, defined as data and assembled into
-a system prompt for any LLM API call.
-
-⚠️  THIS IS A FICTIONAL CHARACTER / ROLEPLAY PROJECT.
-    It is not a real person and is not intended to deceive anyone.
-
-Author: anonymous
-License: MIT
-"""
-
 from dataclasses import dataclass, field
 
 
