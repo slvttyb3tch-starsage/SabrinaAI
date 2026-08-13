@@ -1,0 +1,325 @@
+"""
+A from-scratch, Llama-style decoder-only transformer, implemented in raw PyTorch.
+
+This file defines the ARCHITECTURE ONLY:
+  - no dataset loading
+  - no training loop
+  - no tokenizer
+
+Give it a config, feed it token id tensors, and it will produce logits.
+Everything here mirrors the core ideas in Llama / Llama 2 / Llama 3:
+  - RMSNorm (pre-norm, not LayerNorm)
+  - Rotary Positional Embeddings (RoPE) instead of learned/absolute positions
+  - Grouped-Query Attention (GQA) with causal masking + KV cache support
+  - SwiGLU feedforward network
+  - Weight-tied or untied output projection
+
+Run this file directly to sanity-check shapes with random weights + fake tokens.
+"""
+
+import math
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ModelConfig:
+    vocab_size: int = 32000
+    dim: int = 4096            # hidden size
+    n_layers: int = 32
+    n_heads: int = 32          # query heads
+    n_kv_heads: int = 8        # key/value heads (GQA); set == n_heads for plain MHA
+    hidden_dim_multiple_of: int = 256  # SwiGLU hidden dim rounding
+    ffn_dim_multiplier: Optional[float] = None
+    norm_eps: float = 1e-5
+    max_seq_len: int = 4096
+    rope_theta: float = 10000.0
+    dropout: float = 0.0
+    tie_word_embeddings: bool = False
+
+
+# ---------------------------------------------------------------------------
+# RMSNorm
+# ---------------------------------------------------------------------------
+
+class RMSNorm(nn.Module):
+    """Root Mean Square LayerNorm — cheaper than LayerNorm, no mean-centering,
+    no bias term. This is what Llama uses instead of nn.LayerNorm."""
+
+    def __init__(self, dim: int, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def _norm(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Upcast to float32 for numerical stability, then cast back.
+        out = self._norm(x.float()).type_as(x)
+        return out * self.weight
+
+
+# ---------------------------------------------------------------------------
+# Rotary Positional Embeddings (RoPE)
+# ---------------------------------------------------------------------------
+
+def precompute_rope_freqs(head_dim: int, max_seq_len: int, theta: float = 10000.0) -> torch.Tensor:
+    """Precompute the complex rotation angles used by RoPE for every position
+    up to max_seq_len. Returns a complex tensor of shape (max_seq_len, head_dim/2)."""
+    freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
+    t = torch.arange(max_seq_len, dtype=torch.float32)
+    freqs = torch.outer(t, freqs)  # (max_seq_len, head_dim/2)
+    return torch.polar(torch.ones_like(freqs), freqs)  # complex64, unit magnitude
+
+
+def apply_rope(xq: torch.Tensor, xk: torch.Tensor, freqs_cis: torch.Tensor):
+    """Rotate query/key vectors by position-dependent angles.
+    xq, xk: (batch, seq_len, n_heads, head_dim)
+    freqs_cis: (seq_len, head_dim/2) complex
+    """
+    xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
+    xk_ = torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2))
+
+    freqs_cis = freqs_cis[None, :, None, :]  # (1, seq_len, 1, head_dim/2)
+
+    xq_out = torch.view_as_real(xq_ * freqs_cis).flatten(-2)
+    xk_out = torch.view_as_real(xk_ * freqs_cis).flatten(-2)
+    return xq_out.type_as(xq), xk_out.type_as(xk)
+
+
+# ---------------------------------------------------------------------------
+# Attention (with Grouped-Query Attention + causal mask + optional KV cache)
+# ---------------------------------------------------------------------------
+
+def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """Expand KV heads to match the number of query heads (for GQA).
+    x: (batch, seq_len, n_kv_heads, head_dim) -> (batch, seq_len, n_kv_heads * n_rep, head_dim)
+    """
+    if n_rep == 1:
+        return x
+    bsz, seqlen, n_kv_heads, head_dim = x.shape
+    return (
+        x[:, :, :, None, :]
+        .expand(bsz, seqlen, n_kv_heads, n_rep, head_dim)
+        .reshape(bsz, seqlen, n_kv_heads * n_rep, head_dim)
+    )
+
+
+class Attention(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.n_heads = cfg.n_heads
+        self.n_kv_heads = cfg.n_kv_heads
+        self.n_rep = cfg.n_heads // cfg.n_kv_heads
+        self.head_dim = cfg.dim // cfg.n_heads
+
+        self.wq = nn.Linear(cfg.dim, cfg.n_heads * self.head_dim, bias=False)
+        self.wk = nn.Linear(cfg.dim, cfg.n_kv_heads * self.head_dim, bias=False)
+        self.wv = nn.Linear(cfg.dim, cfg.n_kv_heads * self.head_dim, bias=False)
+        self.wo = nn.Linear(cfg.n_heads * self.head_dim, cfg.dim, bias=False)
+
+        self.dropout = cfg.dropout
+
+        # KV cache buffers, filled lazily during incremental (generation-time) decoding.
+        self.cache_k: Optional[torch.Tensor] = None
+        self.cache_v: Optional[torch.Tensor] = None
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        start_pos: int = 0,
+        use_cache: bool = False,
+    ) -> torch.Tensor:
+        bsz, seqlen, _ = x.shape
+
+        xq = self.wq(x).view(bsz, seqlen, self.n_heads, self.head_dim)
+        xk = self.wk(x).view(bsz, seqlen, self.n_kv_heads, self.head_dim)
+        xv = self.wv(x).view(bsz, seqlen, self.n_kv_heads, self.head_dim)
+
+        xq, xk = apply_rope(xq, xk, freqs_cis)
+
+        if use_cache:
+            if self.cache_k is None:
+                # Lazily allocate cache the first time we're asked to use it.
+                max_len = start_pos + seqlen
+                self.cache_k = torch.zeros(bsz, max_len, self.n_kv_heads, self.head_dim, device=x.device, dtype=x.dtype)
+                self.cache_v = torch.zeros(bsz, max_len, self.n_kv_heads, self.head_dim, device=x.device, dtype=x.dtype)
+            self.cache_k[:, start_pos:start_pos + seqlen] = xk
+            self.cache_v[:, start_pos:start_pos + seqlen] = xv
+            xk = self.cache_k[:, :start_pos + seqlen]
+            xv = self.cache_v[:, :start_pos + seqlen]
+
+        xk = repeat_kv(xk, self.n_rep)
+        xv = repeat_kv(xv, self.n_rep)
+
+        # -> (batch, n_heads, seq_len, head_dim)
+        xq = xq.transpose(1, 2)
+        xk = xk.transpose(1, 2)
+        xv = xv.transpose(1, 2)
+
+        is_causal = seqlen > 1 and not use_cache  # prefill needs causal mask; single-token decode doesn't
+        out = F.scaled_dot_product_attention(
+            xq, xk, xv,
+            is_causal=is_causal,
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+
+        out = out.transpose(1, 2).contiguous().view(bsz, seqlen, -1)
+        return self.wo(out)
+
+
+# ---------------------------------------------------------------------------
+# SwiGLU Feedforward
+# ---------------------------------------------------------------------------
+
+class FeedForward(nn.Module):
+    """SwiGLU MLP: swish(xW1) * (xW3) then projected back down by W2.
+    This is what Llama uses instead of a plain ReLU/GELU MLP."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        hidden_dim = int(2 * (4 * cfg.dim) / 3)
+        if cfg.ffn_dim_multiplier is not None:
+            hidden_dim = int(cfg.ffn_dim_multiplier * hidden_dim)
+        m = cfg.hidden_dim_multiple_of
+        hidden_dim = m * ((hidden_dim + m - 1) // m)
+
+        self.w1 = nn.Linear(cfg.dim, hidden_dim, bias=False)  # gate
+        self.w3 = nn.Linear(cfg.dim, hidden_dim, bias=False)  # up
+        self.w2 = nn.Linear(hidden_dim, cfg.dim, bias=False)  # down
+        self.dropout = nn.Dropout(cfg.dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.dropout(self.w2(F.silu(self.w1(x)) * self.w3(x)))
+
+
+# ---------------------------------------------------------------------------
+# Transformer Block
+# ---------------------------------------------------------------------------
+
+class TransformerBlock(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.attn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
+        self.attn = Attention(cfg)
+        self.ffn_norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
+        self.ffn = FeedForward(cfg)
+
+    def forward(self, x, freqs_cis, start_pos=0, use_cache=False):
+        # Pre-norm residual design: norm -> sublayer -> add residual.
+        x = x + self.attn(self.attn_norm(x), freqs_cis, start_pos, use_cache)
+        x = x + self.ffn(self.ffn_norm(x))
+        return x
+
+
+# ---------------------------------------------------------------------------
+# Full Model
+# ---------------------------------------------------------------------------
+
+class LlamaLikeModel(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+
+        self.tok_embeddings = nn.Embedding(cfg.vocab_size, cfg.dim)
+        self.layers = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layers)])
+        self.norm = RMSNorm(cfg.dim, eps=cfg.norm_eps)
+        self.output = nn.Linear(cfg.dim, cfg.vocab_size, bias=False)
+
+        if cfg.tie_word_embeddings:
+            self.output.weight = self.tok_embeddings.weight
+
+        head_dim = cfg.dim // cfg.n_heads
+        freqs_cis = precompute_rope_freqs(head_dim, cfg.max_seq_len * 2, cfg.rope_theta)
+        self.register_buffer("freqs_cis", freqs_cis, persistent=False)
+
+        self.apply(self._init_weights)
+
+    def _init_weights(self, module):
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+    def forward(
+        self,
+        tokens: torch.Tensor,          # (batch, seq_len) int64 token ids
+        start_pos: int = 0,
+        use_cache: bool = False,
+    ) -> torch.Tensor:
+        bsz, seqlen = tokens.shape
+        h = self.tok_embeddings(tokens)
+
+        freqs_cis = self.freqs_cis[start_pos:start_pos + seqlen].to(h.device)
+
+        for layer in self.layers:
+            h = layer(h, freqs_cis, start_pos, use_cache)
+
+        h = self.norm(h)
+        logits = self.output(h)
+        return logits  # (batch, seq_len, vocab_size)
+
+    @torch.no_grad()
+    def generate(self, tokens: torch.Tensor, max_new_tokens: int = 20, temperature: float = 1.0):
+        """Simple greedy/sampling autoregressive generation using the KV cache."""
+        self.eval()
+        bsz, seqlen = tokens.shape
+
+        # Prefill: run the full prompt once, populate caches.
+        logits = self.forward(tokens, start_pos=0, use_cache=True)
+        next_token = self._sample(logits[:, -1, :], temperature)
+        generated = [next_token]
+
+        pos = seqlen
+        for _ in range(max_new_tokens - 1):
+            logits = self.forward(next_token, start_pos=pos, use_cache=True)
+            next_token = self._sample(logits[:, -1, :], temperature)
+            generated.append(next_token)
+            pos += 1
+
+        return torch.cat([tokens] + generated, dim=1)
+
+    @staticmethod
+    def _sample(logits: torch.Tensor, temperature: float) -> torch.Tensor:
+        if temperature == 0.0:
+            return logits.argmax(dim=-1, keepdim=True)
+        probs = F.softmax(logits / temperature, dim=-1)
+        return torch.multinomial(probs, num_samples=1)
+
+
+# ---------------------------------------------------------------------------
+# Sanity check — run this file directly to verify shapes with random weights
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    # A tiny config so this runs fast on CPU. Scale up dim/n_layers/n_heads
+    # for a real model once you have data + compute.
+    cfg = ModelConfig(
+        vocab_size=1000,
+        dim=128,
+        n_layers=4,
+        n_heads=8,
+        n_kv_heads=2,   # GQA: 4 query heads share each KV head
+        max_seq_len=256,
+    )
+    model = LlamaLikeModel(cfg)
+
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"Model created with {n_params:,} parameters")
+
+    fake_tokens = torch.randint(0, cfg.vocab_size, (2, 16))  # (batch=2, seq_len=16)
+    logits = model(fake_tokens)
+    print("Forward pass logits shape:", logits.shape)  # (2, 16, 1000)
+
+    out = model.generate(fake_tokens[:1, :4], max_new_tokens=10, temperature=0.8)
+    print("Generated token ids:", out.tolist())
