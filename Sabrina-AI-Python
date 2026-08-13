@@ -1,22 +1,3 @@
-"""
-A from-scratch, Llama-style decoder-only transformer, implemented in raw PyTorch.
-
-This file defines the ARCHITECTURE ONLY:
-  - no dataset loading
-  - no training loop
-  - no tokenizer
-
-Give it a config, feed it token id tensors, and it will produce logits.
-Everything here mirrors the core ideas in Llama / Llama 2 / Llama 3:
-  - RMSNorm (pre-norm, not LayerNorm)
-  - Rotary Positional Embeddings (RoPE) instead of learned/absolute positions
-  - Grouped-Query Attention (GQA) with causal masking + KV cache support
-  - SwiGLU feedforward network
-  - Weight-tied or untied output projection
-
-Run this file directly to sanity-check shapes with random weights + fake tokens.
-"""
-
 import math
 from dataclasses import dataclass
 from typing import Optional
